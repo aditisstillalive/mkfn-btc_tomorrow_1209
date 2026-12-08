@@ -11,6 +11,10 @@ type Market = { source: string; daily: Bar[]; hourly: Bar[] };
 const HOSTS = ["https://data-api.binance.vision", "https://api.binance.com"];
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DAY = 86_400_000;
+// The call is pinned to this UTC day: only bars opening before it are used, so a run after
+// 00:00 UTC on Dec 9 still calls Wednesday Dec 9 and never rolls to Thursday.
+const CALL_DAY = Date.UTC(2026, 11, 9);
+const beforeCallDay = (bars: Bar[]) => bars.filter((b) => b.t < CALL_DAY);
 
 // Scheduled FOMC decision days (second day of the meeting), federalreserve.gov calendar.
 // Statement at 14:00 ET = 19:00 UTC in winter, 18:00 UTC in summer (EDT).
@@ -24,7 +28,7 @@ async function klines(interval: string, limit: number): Promise<Bar[]> {
   let lastErr: unknown;
   for (const host of HOSTS) {
     try {
-      const url = `${host}/api/v3/klines?symbol=BTCUSDT&interval=${interval}&limit=${limit}`;
+      const url = `${host}/api/v3/klines?symbol=BTCUSDT&interval=${interval}&limit=${limit}&endTime=${CALL_DAY - 1}`;
       const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
       if (!res.ok) throw new Error(`${res.status} ${url}`);
       const rows = (await res.json()) as unknown[][];
@@ -40,11 +44,15 @@ async function loadMarket(): Promise<Market> {
   try {
     if (process.env.BTC_OFFLINE === "1") throw new Error("offline requested");
     const [daily, hourly] = await Promise.all([klines("1d", 30), klines("1h", 24)]);
-    return { source: "binance-live", daily, hourly };
+    return { source: "binance-live", daily: beforeCallDay(daily), hourly: beforeCallDay(hourly) };
   } catch {
     const snap = JSON.parse(readFileSync(join(HERE, "data", "snapshot.json"), "utf8"));
     const toBar = (r: number[]): Bar => ({ t: r[0]!, o: r[1]!, h: r[2]!, l: r[3]!, c: r[4]! });
-    return { source: `snapshot ${snap.taken}`, daily: snap.daily.map(toBar), hourly: snap.hourly.map(toBar) };
+    return {
+      source: `snapshot ${snap.taken}`,
+      daily: beforeCallDay(snap.daily.map(toBar)),
+      hourly: beforeCallDay(snap.hourly.map(toBar)),
+    };
   }
 }
 
@@ -78,7 +86,8 @@ function call(m: Market): { text: string; facts: Record<string, unknown> } {
   const score = Math.sign(price - ma20) * 2 + Math.sign(price - close3);
   const long = score >= 0;
 
-  const tomorrowT = today.t + DAY;
+  const tomorrowT = CALL_DAY;
+  if (today.t + DAY !== CALL_DAY) throw new Error(`last daily bar ${isoDay(today.t)} is not the day before the call day`);
   const tomorrow = isoDay(tomorrowT);
   const fomc = FOMC_DECISIONS[tomorrow];
 
@@ -86,7 +95,9 @@ function call(m: Market): { text: string; facts: Record<string, unknown> } {
   // Invalidation: the exact prior-day extreme against the call (where the last swing turned),
   // unless it sits more than one ATR away, then one ATR from price.
   const swing = long ? prev.l : prev.h;
-  const inval = Math.abs(swing - price) <= a ? swing : long ? price - a : price + a;
+  // Side guard: the swing must sit against the call (below price for a long, above for a short).
+  const swingOk = (long ? swing < price : swing > price) && Math.abs(swing - price) <= a;
+  const inval = swingOk ? swing : long ? price - a : price + a;
   // Break level the catalyst acts on: the prior-day extreme in the call's direction,
   // only if price has not already crossed it (never claim a break the data already shows).
   const brk = long ? prev.h : prev.l;
@@ -114,10 +125,14 @@ function call(m: Market): { text: string; facts: Record<string, unknown> } {
 }
 
 const m = await loadMarket();
+// --snapshot prints the bars this run used, then still writes the entry, so the committed
+// data/snapshot.json and out/entry.txt come from one fetch and match.
 if (process.argv.includes("--snapshot")) {
   const row = (b: Bar) => [b.t, b.o, b.h, b.l, b.c];
-  console.log(JSON.stringify({ taken: new Date().toISOString(), daily: m.daily.map(row), hourly: m.hourly.map(row) }));
-  process.exit(0);
+  if (!m.source.startsWith("binance-live")) throw new Error("--snapshot needs live data");
+  const snap = { taken: new Date().toISOString(), daily: m.daily.map(row), hourly: m.hourly.map(row) };
+  writeFileSync(join(HERE, "data", "snapshot.json"), JSON.stringify(snap) + "\n", "utf8");
+  console.log(`snapshot ${snap.taken}: ${snap.daily.length} daily, ${snap.hourly.length} hourly bars`);
 }
 const { text, facts } = call(m);
 if (text.length > 400) throw new Error(`call is ${text.length} chars, gate is 400`);
