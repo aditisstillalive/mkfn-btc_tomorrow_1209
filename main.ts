@@ -38,6 +38,7 @@ async function klines(interval: string, limit: number): Promise<Bar[]> {
 
 async function loadMarket(): Promise<Market> {
   try {
+    if (process.env.BTC_OFFLINE === "1") throw new Error("offline requested");
     const [daily, hourly] = await Promise.all([klines("1d", 30), klines("1h", 24)]);
     return { source: "binance-live", daily, hourly };
   } catch {
@@ -82,18 +83,29 @@ function call(m: Market): { text: string; facts: Record<string, unknown> } {
   const fomc = FOMC_DECISIONS[tomorrow];
 
   const target = round(long ? price + 0.6 * a : price - 0.6 * a, 100);
-  // Invalidation: the far side of today's range, or half an ATR, whichever is nearer to price.
-  const inval = long
-    ? round(Math.max(Math.min(today.l, prev.l), price - 0.5 * a), 50)
-    : round(Math.min(Math.max(today.h, prev.h), price + 0.5 * a), 50);
+  // Invalidation: the exact prior-day extreme against the call (where the last swing turned),
+  // unless it sits more than one ATR away, then one ATR from price.
+  const swing = long ? prev.l : prev.h;
+  const inval = Math.abs(swing - price) <= a ? swing : long ? price - a : price + a;
+  // Break level the catalyst acts on: the prior-day extreme in the call's direction,
+  // only if price has not already crossed it (never claim a break the data already shows).
+  const brk = long ? prev.h : prev.l;
+  const brkAhead = long ? brk > price : brk < price;
   const day = weekday(tomorrowT);
+  const prevDay = weekday(prev.t);
 
+  const stops = `${long ? "short" : "long"} stops ${long ? "above" : "below"} ${prevDay}'s ${usd(brk)} ${long ? "high" : "low"}`;
+  const move = long ? "lifts" : "knocks";
   const catalyst = fomc
-    ? `the ${fomc} FOMC decision ${long ? "clears event risk and squeezes shorts" : "sparks a sell-the-news unwind"} ${long ? "above" : "below"} ${usd(long ? prev.h : prev.l)}`
-    : `${long ? "shorts stacked above" : "longs stacked below"} ${usd(long ? prev.h : prev.l)} get forced out on the first test`;
+    ? brkAhead
+      ? `the ${fomc} FOMC decision ${move} price through the ${stops}`
+      : `the ${fomc} FOMC decision ${long ? "extends the squeeze" : "extends the flush"} with no ${long ? "sellers" : "bid"} left at ${usd(brk)}`
+    : brkAhead
+      ? `the first test triggers the ${stops}`
+      : `the break of ${usd(brk)} keeps forcing ${long ? "shorts" : "longs"} out`;
   const text =
     `BTC ${long ? "rises" : "falls"} from ${usd(price)} to ${usd(target)} by ${day}'s close as ${catalyst}; ` +
-    `an hourly close ${long ? "below" : "above"} ${usd(inval)} invalidates the call.`;
+    `an hourly close ${long ? "below" : "above"} ${usd(inval)} kills the call.`;
 
   return {
     text,
